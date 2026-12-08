@@ -7,7 +7,12 @@ import numpy as np
 import pytest
 from astropy.table import Table
 
-from illustrisihl.stellar_profiles import APERTURES, main, measure_profiles
+from illustrisihl.stellar_profiles import (
+    APERTURES,
+    _halo_environment,
+    main,
+    measure_profiles,
+)
 
 
 def test_download_layout_and_aperture_census(tmp_path, monkeypatch):
@@ -20,7 +25,10 @@ def test_download_layout_and_aperture_census(tmp_path, monkeypatch):
         "Group_M_Mean200": [50, 60, 50, 49],
         "Group_R_Mean200": [20, 5, 20, 3],
         "GroupPos": [[0, 0, 0], [22, 0, 0], [0, 0, 0], [10, 0, 0]],
-        "GroupFirstSub": [0, 3, -1, 2],
+        "GroupFirstSub": [0, 3, -1, 1],
+        "GroupVel": np.zeros((4, 3)),
+        "SubhaloGrNr": [0, 3, 0, 1],
+        "SubhaloPos": [[0, 0, 0], [10, 0, 0], [8, 0, 0], [22, 0, 0]],
         "SubhaloLenType": lengths,
     }
     for name, values in fields.items():
@@ -63,13 +71,19 @@ def test_download_layout_and_aperture_census(tmp_path, monkeypatch):
             np.minimum(dx, 100 - dx) <= row["q"] * fields["Group_R_Mean200"][host]
         ) & (formation > 0)
         central = (owner == fields["GroupFirstSub"][host]) & (owner >= 0)
+        own_sat = (owner == 2) & (host == 0)
+        other = (owner >= 0) & ~central
         for col, mask in (
             ("Tq", inside),
             ("Cq", inside & central),
             ("Sq", inside & (owner >= 0) & ~central),
             ("Uq", inside & (owner < 0)),
+            ("Sq_own", inside & own_sat),
+            ("Sq_external", inside & other & ~own_sat),
         ):
             assert row[f"{col}_Msun"] == mass[mask].sum() * 2e10
+        if host == 2:
+            assert row["central_inside_other_r200m"] == -1
 
     monkeypatch.setattr("sys.argv", ["stellar_profiles", str(tmp_path)])
     main()
@@ -84,3 +98,29 @@ def test_download_layout_and_aperture_census(tmp_path, monkeypatch):
     (snapdir / "snap_099.3.hdf5").unlink()
     with pytest.raises(FileNotFoundError):
         measure_profiles(tmp_path)
+
+
+def test_containment_and_approaching_halos():
+    # Target 0 is centered at 97; its central is at 0 in the periodic box.
+    # Two smaller neighbors contain its central, neither is a target.
+    pos = np.zeros((5, 3))
+    pos[:, 0] = [97, 4, 99, 90, 40]
+    radius = np.array([6.0, 4.0, 1.0, 3.0, 2.0])
+    mass = np.array([10.0, 4.0, 1.0, 9.0, 12.0])
+    vel = np.zeros_like(pos)
+    vel[:, 0] = [0, -2, 0, -3, 0]
+    subpos = pos.copy()
+    subpos[0, 0] = 0
+    targets = np.array([0, 4])
+    args = (targets, mass, radius, pos, vel, targets, subpos, 100.0)
+    info = _halo_environment(*args)
+    np.testing.assert_array_equal(info["central_inside_other_r200m"], [1, 0])
+    np.testing.assert_array_equal(info["containing_group_id"], [1, -1])
+    np.testing.assert_array_equal(info["major_infall_candidate"], [1, 0])
+    np.testing.assert_array_equal(info["infall_partner_id"], [1, -1])
+    np.testing.assert_allclose(info["infall_mass_ratio"], [0.4, 0])
+    # Mild peculiar infall is outweighed by Hubble expansion.
+    vel[1, 0] = -0.6
+    info = _halo_environment(*args)
+    assert info["infall_partner_id"][0] == -1
+    assert info["central_inside_other_r200m"][0] == 1

@@ -12,12 +12,15 @@ from astropy.table import Table
 from scipy.spatial import cKDTree
 
 APERTURES = np.array([0.05, 0.1, 0.2, 0.4, 1.0])
-COMPONENTS = ("Tq", "Cq", "Sq", "Uq")
+COMPONENTS = ("Tq", "Cq", "Sq", "Uq", "Sq_own", "Sq_external")
 
 
 def _catalog_field(root, field, selection=()):
     """Read a one-field API export, which may use a root or grouped dataset."""
     path = root / "catalog_099" / f"{field}.hdf5"
+    if not path.is_file():
+        msg = f"Missing {path}. Rerun the updated download_tng100.py to fetch missing catalog fields."
+        raise FileNotFoundError(msg)
     group = "Subhalo" if field.startswith("Subhalo") else "Group"
     with h5py.File(path, "r") as catalog:
         for key in (field, f"{group}/{field}", "data", group):
@@ -54,7 +57,74 @@ def _owners(rows, starts, ends, ids):
     return owners
 
 
-def _accumulate(shell_mass, positions, masses, owners, centers, radii, centrals, box):
+def _halo_environment(group_ids, mass, radius, pos, vel, centrals, subpos, box):
+    """Containment of the actual central and radial infall of distinct FoF pairs at z=0."""
+    # Search all valid spheres, including neighbors below the analysis mass cut.
+    valid = np.flatnonzero((radius > 0) & (mass > 0))
+    inside = np.where(centrals >= 0, 0, -1)
+    container = np.full(len(group_ids), -1)
+    partner = np.full(len(group_ids), -1)
+    ratio = np.zeros(len(group_ids))
+    if valid.size:
+        tree = cKDTree(pos[valid] % box, boxsize=box)
+        max_radius = radius[valid].max()
+
+        def neighbors(point, reach, host_id):
+            indices = tree.query_ball_point(point, np.nextafter(reach, np.inf))
+            others = valid[np.asarray(indices, dtype=np.intp)]
+            others = others[others != host_id]
+            delta = pos[others] - point
+            delta -= box * np.rint(delta / box)
+            return others, delta, np.linalg.norm(delta, axis=1)
+
+        for i, host in enumerate(group_ids):
+            if centrals[i] >= 0:
+                others, _, distance = neighbors(subpos[centrals[i]], max_radius, host)
+                enclosing = others[distance <= radius[others]]
+                if enclosing.size:
+                    inside[i] = 1
+                    # Most massive container; lowest catalog ID breaks a mass tie.
+                    container[i] = enclosing[
+                        np.lexsort((enclosing, -mass[enclosing]))[0]
+                    ]
+
+            others, delta, distance = neighbors(
+                pos[host], radius[host] + max_radius, host
+            )
+            overlap = (distance > 0) & (distance <= radius[host] + radius[others])
+            other, delta, d = others[overlap], delta[overlap], distance[overlap]
+            # At z=0 H0*d_phys = (100*h)*(d_ckpc/h / (1000*h)) = 0.1*d km/s.
+            v_radial = (
+                np.einsum("ij,ij->i", vel[other] - vel[host], delta) / d + 0.1 * d
+            )
+            incoming = other[v_radial < 0]
+            if incoming.size:
+                mu = np.minimum(mass[incoming], mass[host]) / np.maximum(
+                    mass[incoming], mass[host]
+                )
+                best = np.lexsort((incoming, -mu))[0]
+                partner[i], ratio[i] = incoming[best], mu[best]
+    return {
+        "central_inside_other_r200m": inside,
+        "containing_group_id": container,
+        "infall_partner_id": partner,
+        "infall_mass_ratio": ratio,
+        "major_infall_candidate": (ratio >= 0.25).astype(int),
+    }
+
+
+def _accumulate(
+    shell_mass,
+    positions,
+    masses,
+    owners,
+    centers,
+    radii,
+    centrals,
+    box,
+    group_ids,
+    subhalo_group,
+):
     """Add one block of true stars to the disjoint radial shells of all hosts."""
     positions = positions % box
     tree = cKDTree(positions, boxsize=box)
@@ -76,11 +146,16 @@ def _accumulate(shell_mass, positions, masses, owners, centers, radii, centrals,
         mass = masses[idx]
         central = (owner >= 0) & (owner == centrals[host])
         other = (owner >= 0) & (owner != centrals[host])
+        own_satellite = np.zeros_like(other)
+        own_satellite[other] = subhalo_group[owner[other]] == group_ids[host]
+        external = other & ~own_satellite
         unassigned = owner == -1
         shell_mass[host, :, 0] += np.bincount(
             shell, weights=mass, minlength=len(edges2)
         )
-        for column, mask in enumerate((central, other, unassigned), start=1):
+        for column, mask in enumerate(
+            (central, other, unassigned, own_satellite, external), start=1
+        ):
             shell_mass[host, :, column] += np.bincount(
                 shell[mask], weights=mass[mask], minlength=len(edges2)
             )
@@ -117,9 +192,22 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
     mass_unit = 1e10 / h
     halo_mass = _catalog_field(root, "Group_M_Mean200").astype(np.float64) * mass_unit
     group_ids = np.flatnonzero(halo_mass >= min_mass_msun)
-    centers = _catalog_field(root, "GroupPos")[group_ids].astype(np.float64) % box
-    radii = _catalog_field(root, "Group_R_Mean200")[group_ids].astype(np.float64)
+    all_centers = _catalog_field(root, "GroupPos").astype(np.float64) % box
+    all_radii = _catalog_field(root, "Group_R_Mean200").astype(np.float64)
+    centers = all_centers[group_ids]
+    radii = all_radii[group_ids]
     centrals = _catalog_field(root, "GroupFirstSub")[group_ids].astype(np.int32)
+    subhalo_group = _catalog_field(root, "SubhaloGrNr")
+    environment = _halo_environment(
+        group_ids,
+        halo_mass,
+        all_radii,
+        all_centers,
+        _catalog_field(root, "GroupVel"),
+        centrals,
+        _catalog_field(root, "SubhaloPos").astype(np.float64),
+        box,
+    )
     shell_mass = np.zeros((len(group_ids), len(APERTURES), len(COMPONENTS)))
 
     for chunk, first_row in enumerate(file_starts):
@@ -159,13 +247,20 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
                     radii,
                     centrals,
                     box,
+                    group_ids,
+                    subhalo_group,
                 )
 
     cumulative = np.cumsum(shell_mass, axis=1) * mass_unit
     if not np.allclose(
-        cumulative[:, :, 0], cumulative[:, :, 1:].sum(axis=2), rtol=1e-10, atol=0
+        cumulative[:, :, 0], cumulative[:, :, 1:4].sum(axis=2), rtol=1e-10, atol=0
     ):
         msg = "Mass closure failed: Tq differs from Cq + Sq + Uq."
+        raise ArithmeticError(msg)
+    if not np.allclose(
+        cumulative[:, :, 2], cumulative[:, :, 4:].sum(axis=2), rtol=1e-10, atol=0
+    ):
+        msg = "Satellite mass closure failed: Sq differs from Sq_own + Sq_external."
         raise ArithmeticError(msg)
     table = Table()
     for name, values in (
@@ -178,6 +273,8 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
     table["q"] = np.tile(APERTURES, len(group_ids))
     for column, name in enumerate(COMPONENTS):
         table[f"{name}_Msun"] = cumulative[:, :, column].ravel()
+    for name, values in environment.items():
+        table[name] = np.repeat(values, len(APERTURES))
     return table
 
 
