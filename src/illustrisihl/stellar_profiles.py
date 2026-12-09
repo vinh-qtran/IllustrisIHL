@@ -1,8 +1,9 @@
-"""Measure cumulative stellar masses from download_tng100.py's snapshot-99 files."""
+"""Measure cumulative stellar masses and counts in TNG50-1, TNG100-1, or TNG300-1."""
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,14 +13,16 @@ from astropy.table import Table
 from scipy.spatial import cKDTree
 
 APERTURES = np.array([0.05, 0.1, 0.2, 0.4, 1.0])
+# Original snapshot chunk counts identify the run even in a custom data directory.
+DEFAULT_MIN_MASS_BY_CHUNKS = {680: 1e10, 448: 1e11, 600: 1e12}
 COMPONENTS = ("Tq", "Cq", "Sq", "Uq", "Sq_own", "Sq_external")
 
 
-def _catalog_field(root, field, selection=()):
+def _catalog_field(catalog_dir, field, selection=()):
     """Read a one-field API export, which may use a root or grouped dataset."""
-    path = root / "catalog_099" / f"{field}.hdf5"
+    path = catalog_dir / f"{field}.hdf5"
     if not path.is_file():
-        msg = f"Missing {path}. Rerun the updated download_tng100.py to fetch missing catalog fields."
+        msg = f"Missing {path}. Rerun the downloader for this simulation."
         raise FileNotFoundError(msg)
     group = "Subhalo" if field.startswith("Subhalo") else "Group"
     with h5py.File(path, "r") as catalog:
@@ -30,9 +33,11 @@ def _catalog_field(root, field, selection=()):
         raise KeyError(msg)
 
 
-def _subhalo_intervals(root, starts):
+def _subhalo_intervals(catalog_dir, starts):
     """Discard empty intervals but preserve the original global subhalo IDs."""
-    lengths = _catalog_field(root, "SubhaloLenType", np.s_[:, 4]).astype(np.int64)
+    lengths = _catalog_field(catalog_dir, "SubhaloLenType", np.s_[:, 4]).astype(
+        np.int64
+    )
     if starts.shape != lengths.shape or np.any(lengths < 0):
         msg = "Subhalo offsets and type-4 catalog lengths are inconsistent."
         raise ValueError(msg)
@@ -57,12 +62,25 @@ def _owners(rows, starts, ends, ids):
     return owners
 
 
-def _halo_environment(group_ids, mass, radius, pos, vel, centrals, subpos, box):
-    """Containment of the actual central and radial infall of distinct FoF pairs at z=0."""
+def _halo_environment(
+    group_ids,
+    mass,
+    radius,
+    pos,
+    vel,
+    centrals,
+    subpos,
+    box,
+    *,
+    scale_factor=1.0,
+    hubble_per_ckpc_h=0.1,
+):
+    """Containment of the actual central and radial infall of distinct FoF pairs."""
     # Search all valid spheres, including neighbors below the analysis mass cut.
     valid = np.flatnonzero((radius > 0) & (mass > 0))
     inside = np.where(centrals >= 0, 0, -1)
     container = np.full(len(group_ids), -1)
+    container_mass_ratio = np.full(len(group_ids), np.nan)
     partner = np.full(len(group_ids), -1)
     ratio = np.zeros(len(group_ids))
     if valid.size:
@@ -87,15 +105,19 @@ def _halo_environment(group_ids, mass, radius, pos, vel, centrals, subpos, box):
                     container[i] = enclosing[
                         np.lexsort((enclosing, -mass[enclosing]))[0]
                     ]
+                    if mass[host] > 0:
+                        container_mass_ratio[i] = mass[container[i]] / mass[host]
 
             others, delta, distance = neighbors(
                 pos[host], radius[host] + max_radius, host
             )
             overlap = (distance > 0) & (distance <= radius[host] + radius[others])
             other, delta, d = others[overlap], delta[overlap], distance[overlap]
-            # At z=0 H0*d_phys = (100*h)*(d_ckpc/h / (1000*h)) = 0.1*d km/s.
+            # GroupVel / a is peculiar velocity in km/s (TNG group catalog units).
             v_radial = (
-                np.einsum("ij,ij->i", vel[other] - vel[host], delta) / d + 0.1 * d
+                np.einsum("ij,ij->i", vel[other] - vel[host], delta)
+                / (d * scale_factor)
+                + hubble_per_ckpc_h * d
             )
             incoming = other[v_radial < 0]
             if incoming.size:
@@ -107,6 +129,7 @@ def _halo_environment(group_ids, mass, radius, pos, vel, centrals, subpos, box):
     return {
         "central_inside_other_r200m": inside,
         "containing_group_id": container,
+        "container_mass_ratio": container_mass_ratio,
         "infall_partner_id": partner,
         "infall_mass_ratio": ratio,
         "major_infall_candidate": (ratio >= 0.25).astype(int),
@@ -115,6 +138,7 @@ def _halo_environment(group_ids, mass, radius, pos, vel, centrals, subpos, box):
 
 def _accumulate(
     shell_mass,
+    shell_counts,
     positions,
     masses,
     owners,
@@ -150,68 +174,115 @@ def _accumulate(
         own_satellite[other] = subhalo_group[owner[other]] == group_ids[host]
         external = other & ~own_satellite
         unassigned = owner == -1
-        shell_mass[host, :, 0] += np.bincount(
-            shell, weights=mass, minlength=len(edges2)
-        )
         for column, mask in enumerate(
-            (central, other, unassigned, own_satellite, external), start=1
+            (slice(None), central, other, unassigned, own_satellite, external)
         ):
+            component_shell = shell[mask]
             shell_mass[host, :, column] += np.bincount(
-                shell[mask], weights=mass[mask], minlength=len(edges2)
+                component_shell, weights=mass[mask], minlength=len(edges2)
+            )
+            shell_counts[host, :, column] += np.bincount(
+                component_shell, minlength=len(edges2)
             )
 
 
-def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Table:
-    """Return one row per selected FoF group and aperture for TNG100-1 at z=0.
+def measure_profiles(
+    data_dir, min_mass_msun=None, *, block_size=250_000, snapshot=99
+) -> Table:
+    """Return one row per selected FoF group and aperture at the selected snapshot.
 
     Group IDs refer to the original catalog. Stellar masses are current solar
     masses. Sq includes every other subhalo contributing stars to the sphere,
     including subhalos belonging to other FoF groups.
     """
+    if not 0 <= snapshot <= 99:
+        msg = "snapshot must be between 0 and 99"
+        raise ValueError(msg)
+    tag = f"{snapshot:03d}"
     root = Path(data_dir)
-    if block_size <= 0 or not np.isfinite(min_mass_msun) or min_mass_msun < 0:
+    catalog_dir = root / f"catalog_{tag}"
+    if block_size <= 0 or (
+        min_mass_msun is not None
+        and (not np.isfinite(min_mass_msun) or min_mass_msun < 0)
+    ):
         msg = (
             "Block size must be positive and the mass threshold finite and nonnegative."
         )
         raise ValueError(msg)
-    with h5py.File(root / "stellar_offsets_099.hdf5", "r") as offsets:
+    with h5py.File(root / f"stellar_offsets_{tag}.hdf5", "r") as offsets:
         file_starts = offsets["FileStarStart"][:].astype(np.int64)
         intervals = _subhalo_intervals(
-            root, offsets["SubhaloStarStart"][:].astype(np.int64)
+            catalog_dir, offsets["SubhaloStarStart"][:].astype(np.int64)
         )
     if file_starts.size == 0 or file_starts[0] != 0 or np.any(np.diff(file_starts) < 0):
         msg = "Invalid snapshot chunk offsets."
         raise ValueError(msg)
-    snapdir = root / "snapdir_099"
-    with h5py.File(snapdir / "snap_099.0.hdf5", "r") as first:
-        # Some API subsets omit original header attributes. These fallbacks
-        # are specific to the TNG100-1 data product this module accepts.
+    if min_mass_msun is None:
+        # Preserve the historical threshold for nonstandard rechunked inputs.
+        min_mass_msun = DEFAULT_MIN_MASS_BY_CHUNKS.get(file_starts.size, 1e11)
+    snapdir = root / f"snapdir_{tag}"
+    with h5py.File(snapdir / f"snap_{tag}.0.hdf5", "r") as first:
+        # API field subsets can omit BoxSize. The supported runs have
+        # different file counts (from the original offsets) and periodic boxes.
         header = first["Header"].attrs if "Header" in first else {}
         h = float(header.get("HubbleParam", 0.6774))
-        box = float(header.get("BoxSize", 75_000.0))
+        box = header.get("BoxSize")
+        if box is None:
+            box = {680: 35_000.0, 448: 75_000.0, 600: 205_000.0}.get(file_starts.size)
+            if box is None:
+                msg = "Missing BoxSize and unrecognized snapshot file count"
+                raise ValueError(msg)
+        box = float(box)
+        if "Time" in header:
+            a = float(header["Time"])
+        elif "Redshift" in header:
+            a = 1 / (1 + float(header["Redshift"]))
+        elif snapshot == 99:
+            a = 1.0
+        else:
+            metadata = root / f"snapshot_{tag}.json"
+            if not metadata.is_file():
+                msg = (
+                    f"Missing snapshot time. Rerun the downloader with "
+                    f"--snapshot {snapshot} to save {metadata.name}."
+                )
+                raise ValueError(msg)
+            a = 1 / (1 + float(json.loads(metadata.read_text())["redshift"]))
+        if not np.isfinite(a) or a <= 0:
+            msg = f"Invalid scale factor for snapshot {snapshot}: {a}"
+            raise ValueError(msg)
+        # H(a) times physical separation for one comoving kpc/h (flat TNG cosmology).
+        omega_m = float(header.get("Omega0", 0.3089))
+        omega_l = float(header.get("OmegaLambda", 0.6911))
+        hubble_per_ckpc_h = 0.1 * a * np.sqrt(omega_m / a**3 + omega_l)
     mass_unit = 1e10 / h
-    halo_mass = _catalog_field(root, "Group_M_Mean200").astype(np.float64) * mass_unit
+    halo_mass = (
+        _catalog_field(catalog_dir, "Group_M_Mean200").astype(np.float64) * mass_unit
+    )
     group_ids = np.flatnonzero(halo_mass >= min_mass_msun)
-    all_centers = _catalog_field(root, "GroupPos").astype(np.float64) % box
-    all_radii = _catalog_field(root, "Group_R_Mean200").astype(np.float64)
+    all_centers = _catalog_field(catalog_dir, "GroupPos").astype(np.float64) % box
+    all_radii = _catalog_field(catalog_dir, "Group_R_Mean200").astype(np.float64)
     centers = all_centers[group_ids]
     radii = all_radii[group_ids]
-    centrals = _catalog_field(root, "GroupFirstSub")[group_ids].astype(np.int32)
-    subhalo_group = _catalog_field(root, "SubhaloGrNr")
+    centrals = _catalog_field(catalog_dir, "GroupFirstSub")[group_ids].astype(np.int32)
+    subhalo_group = _catalog_field(catalog_dir, "SubhaloGrNr")
     environment = _halo_environment(
         group_ids,
         halo_mass,
         all_radii,
         all_centers,
-        _catalog_field(root, "GroupVel"),
+        _catalog_field(catalog_dir, "GroupVel"),
         centrals,
-        _catalog_field(root, "SubhaloPos").astype(np.float64),
+        _catalog_field(catalog_dir, "SubhaloPos").astype(np.float64),
         box,
+        scale_factor=a,
+        hubble_per_ckpc_h=hubble_per_ckpc_h,
     )
     shell_mass = np.zeros((len(group_ids), len(APERTURES), len(COMPONENTS)))
+    shell_counts = np.zeros(shell_mass.shape, dtype=np.int64)
 
     for chunk, first_row in enumerate(file_starts):
-        path = snapdir / f"snap_099.{chunk}.hdf5"
+        path = snapdir / f"snap_{tag}.{chunk}.hdf5"
         with h5py.File(path, "r") as snap:
             particles = snap.get("PartType4")
             nrows = len(particles["Masses"]) if particles is not None else 0
@@ -240,6 +311,7 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
                 rows = first_row + start + np.flatnonzero(stars)
                 _accumulate(
                     shell_mass,
+                    shell_counts,
                     coords[block][stars].astype(np.float64),
                     particles["Masses"][block][stars].astype(np.float64),
                     _owners(rows, *intervals),
@@ -252,6 +324,7 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
                 )
 
     cumulative = np.cumsum(shell_mass, axis=1) * mass_unit
+    counts = np.cumsum(shell_counts, axis=1)
     if not np.allclose(
         cumulative[:, :, 0], cumulative[:, :, 1:4].sum(axis=2), rtol=1e-10, atol=0
     ):
@@ -273,6 +346,8 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
     table["q"] = np.tile(APERTURES, len(group_ids))
     for column, name in enumerate(COMPONENTS):
         table[f"{name}_Msun"] = cumulative[:, :, column].ravel()
+    for column, name in enumerate(COMPONENTS):
+        table[f"N_{name}"] = counts[:, :, column].ravel()
     for name, values in environment.items():
         table[name] = np.repeat(values, len(APERTURES))
     return table
@@ -281,27 +356,30 @@ def measure_profiles(data_dir, min_mass_msun=1e12, *, block_size=250_000) -> Tab
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "data_dir", type=Path, help="directory populated by download_tng100.py"
+        "data_dir", type=Path, help="directory populated by the TNG downloader"
     )
     parser.add_argument(
-        "--min-mass", type=float, default=1e12, help="inclusive M200m cut in Msun"
+        "--min-mass",
+        type=float,
+        help="inclusive M200m cut in Msun (defaults: TNG50 1e10, TNG100 1e11, TNG300 1e12)",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        help="new CSV (default: DATA_DIR/stellar_profiles_099.csv)",
+        help="CSV to create or replace (default: DATA_DIR/stellar_profiles_NNN.csv)",
+    )
+    parser.add_argument(
+        "--snapshot", type=int, default=99, help="snapshot number, 0-99 (default: 99)"
     )
     args = parser.parse_args()
-    output = args.output or args.data_dir / "stellar_profiles_099.csv"
-    if output.exists():
-        parser.error(f"{output} already exists; choose a new --output path")
-    table = measure_profiles(args.data_dir, args.min_mass)
+    if not 0 <= args.snapshot <= 99:
+        parser.error("--snapshot must be between 0 and 99")
+    output = args.output or args.data_dir / f"stellar_profiles_{args.snapshot:03d}.csv"
+    table = measure_profiles(args.data_dir, args.min_mass, snapshot=args.snapshot)
     with TemporaryDirectory(dir=output.parent) as work:
         staged = Path(work) / "profiles.csv"
         table.write(staged, format="ascii.csv")
-        output.hardlink_to(
-            staged
-        )  # Publish the completed CSV without overwriting another run.
+        staged.replace(output)
 
 
 if __name__ == "__main__":
