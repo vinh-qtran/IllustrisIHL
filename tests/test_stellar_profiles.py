@@ -136,6 +136,21 @@ def test_download_layout_and_aperture_census(
     assert output.read_bytes() == saved
 
 
+@pytest.mark.parametrize("destination", ["missing/result.csv", "existing_dir"])
+def test_invalid_output_before_measurement(tmp_path, monkeypatch, capsys, destination):
+    (tmp_path / "existing_dir").mkdir()
+    measure = Mock()
+    monkeypatch.setattr("illustrisihl.stellar_profiles.measure_profiles", measure)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["stellar_profiles", str(tmp_path), "--output", str(tmp_path / destination)],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    measure.assert_not_called()
+    assert str(tmp_path) in capsys.readouterr().err
+
+
 def test_containment_and_approaching_halos():
     # Target 0 is centered at 97; its central is at 0 in the periodic box.
     # Two smaller neighbors contain its central, neither is a target.

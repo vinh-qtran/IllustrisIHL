@@ -1,13 +1,52 @@
 """Check the full fresh download and a subsequent restart with local HDF5 data."""
 
 import io
+from email.message import Message
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.response import addinfourl
 
 import h5py
 import numpy as np
 import pytest
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_retry_truncated_hdf5(tmp_path, monkeypatch, recovers):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    if not (scripts / "download_tng.py").is_file():
+        pytest.skip("The local download script is outside version control.")
+    monkeypatch.syspath_prepend(str(scripts))
+    downloader = import_module("download_tng")
+
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as h5:
+        h5["rows"] = np.arange(100)
+    good = buffer.getvalue()
+    truncated = good[:-512]
+    url = "https://example.org/snap.hdf5"
+    path = tmp_path / "snap.hdf5"
+    bodies = [truncated] * (1 if recovers else 4)
+    if recovers:
+        path.write_bytes(truncated)  # Repair a bad file left by an earlier run.
+        bodies.append(good)
+    fetch = Mock(
+        side_effect=[addinfourl(io.BytesIO(body), Message(), url) for body in bodies]
+    )
+    sleep = Mock()
+    monkeypatch.setattr(downloader, "urlopen", fetch)
+    monkeypatch.setattr(downloader.time, "sleep", sleep)
+    if recovers:
+        downloader.download(url, path, "test-key")
+        assert path.read_bytes() == good
+        downloader.download(url, path, "test-key")
+    else:
+        with pytest.raises(downloader.InvalidHDF5Error, match=path.name):
+            downloader.download(url, path, "test-key")
+        assert not path.exists()
+    assert fetch.call_count == len(bodies)
+    assert sleep.call_count == len(bodies) - 1
 
 
 @pytest.mark.parametrize(

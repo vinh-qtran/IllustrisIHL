@@ -191,9 +191,27 @@ def measure_profiles(
 ) -> Table:
     """Return one row per selected FoF group and aperture at the selected snapshot.
 
-    Group IDs refer to the original catalog. Stellar masses are current solar
-    masses. Sq includes every other subhalo contributing stars to the sphere,
-    including subhalos belonging to other FoF groups.
+    Each aperture includes particles within q * R200m of GroupPos, using periodic
+    distances. Only type-4 particles with positive formation time contribute.
+    For each component, <component>_Msun is its current stellar mass in solar
+    masses and N_<component> is the integer number of those same particles.
+    Tq includes all stars, Cq those bound to the target central subhalo, Sq
+    those bound to any other subhalo, and Uq those assigned to no subhalo.
+    Sq_own counts the contribution from satellites of the target FoF group.
+    Sq_external includes contributions from subhalos of other FoF groups,
+    including their centrals. Sq is the sum of Sq_own and Sq_external.
+
+    Environment columns repeat across apertures. central_inside_other_r200m
+    is 1 if the target central's SubhaloPos lies within another FoF group's
+    R200m around its GroupPos, 0 if outside all such spheres, and -1 if the
+    target has no central. containing_group_id identifies the most massive
+    enclosing FoF group and container_mass_ratio is its M200m divided by the
+    target's M200m (respectively -1 and NaN when no container is found).
+    infall_partner_id identifies the overlapping FoF group with decreasing
+    physical separation and the largest smaller-to-larger M200m ratio.
+    infall_mass_ratio stores that ratio. With no partner, the ID is -1 and
+    the ratio is 0. major_infall_candidate is 1 for a ratio of at least 0.25.
+    All IDs refer to the original snapshot catalog.
     """
     if not 0 <= snapshot <= 99:
         msg = "snapshot must be between 0 and 99"
@@ -219,7 +237,9 @@ def measure_profiles(
         raise ValueError(msg)
     if min_mass_msun is None:
         # Preserve the historical threshold for nonstandard rechunked inputs.
-        min_mass_msun = DEFAULT_MIN_MASS_BY_CHUNKS.get(file_starts.size, 1e11)
+        min_mass_msun = DEFAULT_MIN_MASS_BY_CHUNKS.get(
+            file_starts.size, DEFAULT_MIN_MASS_BY_CHUNKS[448]
+        )
     snapdir = root / f"snapdir_{tag}"
     with h5py.File(snapdir / f"snap_{tag}.0.hdf5", "r") as first:
         # API field subsets can omit BoxSize. The supported runs have
@@ -361,7 +381,7 @@ def main():
     parser.add_argument(
         "--min-mass",
         type=float,
-        help="inclusive M200m cut in Msun (defaults: TNG50 1e10, TNG100 1e11, TNG300 1e12)",
+        help="inclusive M200m cut in Msun (default inferred from the simulation)",
     )
     parser.add_argument(
         "--output",
@@ -375,8 +395,14 @@ def main():
     if not 0 <= args.snapshot <= 99:
         parser.error("--snapshot must be between 0 and 99")
     output = args.output or args.data_dir / f"stellar_profiles_{args.snapshot:03d}.csv"
-    table = measure_profiles(args.data_dir, args.min_mass, snapshot=args.snapshot)
+    if not output.parent.is_dir():
+        parser.error(
+            f"output directory does not exist or is not a directory: {output.parent}"
+        )
+    if output.is_dir():
+        parser.error(f"output path is a directory: {output}")
     with TemporaryDirectory(dir=output.parent) as work:
+        table = measure_profiles(args.data_dir, args.min_mass, snapshot=args.snapshot)
         staged = Path(work) / "profiles.csv"
         table.write(staged, format="ascii.csv")
         staged.replace(output)
